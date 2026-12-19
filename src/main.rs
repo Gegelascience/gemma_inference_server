@@ -14,7 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Modèle Gemma 3 chargé avec succès !");
 
     let result = model.generate(
-        "Quelle est la capitale de la France ? Sois bref et précis.",
+        "Quelle est la capitale de la France ?",
+        Some("Sois bref et précis."), // system_prompt
         60,   // max_new_tokens
         0.7,  // temperature
         50,   // top_k

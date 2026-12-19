@@ -308,16 +308,24 @@ impl Gemma3RustFast {
     pub fn generate(
         &mut self,
         prompt: &str,
+        system_prompt: Option<&str>,
         max_new_tokens: usize,
         temperature: f32,
         top_k: usize,
         top_p: f32,
         repetition_penalty: f32,
     ) -> Result<String, String> {
-        let formatted = format!(
-            "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
-            prompt
-        );
+        let formatted = match system_prompt {
+            Some(sys) if !sys.trim().is_empty() => format!(
+                "<start_of_turn>user\n{}\n\n{}<end_of_turn>\n<start_of_turn>model\n",
+                sys.trim(),
+                prompt
+            ),
+            _ => format!(
+                "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
+                prompt
+            ),
+        };
         let tokens = self.tokenizer.encode(&formatted, true);
         let mut all_tokens = tokens.clone();
         let mut cache = self.create_cache(tokens.len() + max_new_tokens);
