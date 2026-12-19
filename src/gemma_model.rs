@@ -181,9 +181,10 @@ impl Gemma3RustFast {
     pub fn forward(&self, token_ids: &[usize], cache: &mut KVCache) -> Result<Array1<f32>, String> {
         let seq_len = token_ids.len();
         let start_pos = cache.seq_len;
+        let total_seq_len = start_pos + seq_len;
         let dim = self.model_config.dim;
 
-        // Extraction des embeddings + mise à l'échelle sqrt(dim)
+        // 1. Embeddings + mise à l'échelle sqrt(dim)
         let embed_table = self.w2("model.embed_tokens.weight");
         let scale_embed = (dim as f32).sqrt();
         let mut h = Array2::<f32>::zeros((seq_len, dim));
@@ -192,28 +193,39 @@ impl Gemma3RustFast {
             h.row_mut(idx).assign(&(&row * scale_embed));
         }
 
-        // Masque causal si seq_len > 1
-        let mask: Option<Array2<f32>> = if seq_len > 1 {
-            let mut m = Array2::<f32>::zeros((seq_len, start_pos + seq_len));
-            for i in 0..seq_len {
-                for j in (i + 1)..seq_len {
-                    m[[i, start_pos + j]] = -1e9;
-                }
-            }
-            Some(m)
-        } else {
-            None
-        };
-
         let n_heads = self.model_config.n_heads;
         let n_kv_heads = self.model_config.n_kv_heads;
         let head_dim = self.model_config.head_dim;
         let n_rep = n_heads / n_kv_heads;
 
+        // Optionnel : si votre ModelConfig expose sliding_window (ex. Some(512) ou Some(1024)),
+        // adaptez cette valeur selon config.json.
+        let sliding_window: Option<usize> = None;
+
         for i in 0..self.model_config.n_layers {
             let prefix = format!("model.layers.{}", i);
+            let is_global_attn = (i + 1) % 6 == 0;
 
-            // 1. Projections Q, K, V
+            // Masque causal + fenêtre glissante éventuelle sur l'historique complet [seq_len, total_seq_len]
+            let mut mask = Array2::<f32>::zeros((seq_len, total_seq_len));
+            for q_idx in 0..seq_len {
+                let q_pos = start_pos + q_idx;
+                for k_pos in 0..total_seq_len {
+                    let future = k_pos > q_pos;
+                    let outside_window = if !is_global_attn {
+                        sliding_window
+                            .map(|w| q_pos >= w && k_pos <= q_pos - w)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if future || outside_window {
+                        mask[[q_idx, k_pos]] = -1e9;
+                    }
+                }
+            }
+
+            // 2. Projections Q, K, V
             let h_norm = self.rms_norm_2d(&h, self.w1(&format!("{}.input_layernorm.weight", prefix)));
 
             let q = h_norm
@@ -229,51 +241,45 @@ impl Gemma3RustFast {
                 .into_shape_with_order((seq_len, n_kv_heads, head_dim))
                 .map_err(|e| e.to_string())?;
 
-            // 2. QK-Norm & RoPE
+            // 3. QK-Norm & RoPE
             let q = self.rms_norm_3d(&q, self.w1(&format!("{}.self_attn.q_norm.weight", prefix)));
             let k = self.rms_norm_3d(&k, self.w1(&format!("{}.self_attn.k_norm.weight", prefix)));
 
             let q = self.apply_rope(&q, start_pos, self.theta_cache[i]);
             let k = self.apply_rope(&k, start_pos, self.theta_cache[i]);
 
-            // 3. Mise à jour du KVCache
+            // 4. Mise à jour du KVCache
             let (k_cached, v_cached) = cache.update(i, k.view(), v.view())?;
-            let total_seq_len = k_cached.shape()[0];
-
-            // 4. Multi-Query / Grouped-Query Attention
             let k_rep = self.repeat_kv(k_cached, n_rep);
             let v_rep = self.repeat_kv(v_cached, n_rep);
 
-            // Calcul des scores par tête : [n_heads, seq_len, total_seq_len]
+            // 5. Attention
             let mut scores = Array3::<f32>::zeros((n_heads, seq_len, total_seq_len));
             for head in 0..n_heads {
-                let q_h = q.slice(s![.., head, ..]); // [seq_len, head_dim]
-                let k_h = k_rep.slice(s![.., head, ..]); // [total_seq_len, head_dim]
-                let mut head_scores = q_h.dot(&k_h.t()) * self.model_config.scale;
-                if let Some(ref m) = mask {
-                    head_scores += m;
-                }
+                let q_h = q.slice(s![.., head, ..]);
+                let k_h = k_rep.slice(s![.., head, ..]);
+                let head_scores = q_h.dot(&k_h.t()) * self.model_config.scale + &mask;
                 scores.slice_mut(s![head, .., ..]).assign(&head_scores);
             }
 
             let probs = self.softmax_3d(&scores);
 
-
-            // Somme pondérée des valeurs -> [seq_len, n_heads * head_dim]
             let mut attn_out = Array3::zeros((seq_len, n_heads, head_dim));
             for head in 0..n_heads {
-                let p_h = probs.slice(s![head, .., ..]); // [seq_len, total_seq_len]
-                let v_h = v_rep.slice(s![.., head, ..]); // [total_seq_len, head_dim]
-                let out_h = p_h.dot(&v_h); // [seq_len, head_dim]
-                attn_out.slice_mut(s![.., head, ..]).assign(&out_h);
+                let p_h = probs.slice(s![head, .., ..]);
+                let v_h = v_rep.slice(s![.., head, ..]);
+                attn_out.slice_mut(s![.., head, ..]).assign(&p_h.dot(&v_h));
             }
-            let attn_out_2d = attn_out.into_shape_with_order((seq_len, n_heads * head_dim)).map_err(|e| e.to_string())?;
+            let attn_out_2d = attn_out
+                .into_shape_with_order((seq_len, n_heads * head_dim))
+                .map_err(|e| e.to_string())?;
             let attn_proj = attn_out_2d.dot(&self.w2(&format!("{}.self_attn.o_proj.weight_T", prefix)));
             h = &h + &self.rms_norm_2d(
                 &attn_proj,
                 self.w1(&format!("{}.post_attention_layernorm.weight", prefix)),
             );
-            // 5. MLP (GeGLU)
+
+            // 6. MLP (GeGLU)
             let mlp_in = self.rms_norm_2d(
                 &h,
                 self.w1(&format!("{}.pre_feedforward_layernorm.weight", prefix)),
@@ -286,11 +292,17 @@ impl Gemma3RustFast {
                 self.w1(&format!("{}.post_feedforward_layernorm.weight", prefix)),
             );
         }
-        // Avance du pointeur du cache une fois toutes les couches terminées
+
         cache.advance(seq_len)?;
         let h_final = self.rms_norm_2d(&h, self.w1("model.norm.weight"));
         let last_hidden = h_final.row(seq_len - 1);
-        Ok(last_hidden.dot(&self.w2("model.embed_tokens.weight_T")))
+
+        let logits = if self.weights.contains_key("lm_head.weight_T") {
+            last_hidden.dot(&self.w2("lm_head.weight_T"))
+        } else {
+            last_hidden.dot(&self.w2("model.embed_tokens.weight_T"))
+        };
+        Ok(logits)
     }
     
     pub fn generate(
@@ -306,7 +318,7 @@ impl Gemma3RustFast {
             "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
             prompt
         );
-        let tokens = self.tokenizer.encode(&formatted, false);
+        let tokens = self.tokenizer.encode(&formatted, true);
         let mut all_tokens = tokens.clone();
         let mut cache = self.create_cache(tokens.len() + max_new_tokens);
         // Prefill
