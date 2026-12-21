@@ -13,7 +13,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_core::Stream;
 use gemma_inference_server::{ChatSession, Gemma3RustFast};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -32,7 +31,7 @@ enum LegacyStreamMsg {
 }
 
 enum WorkerCmd {
-    Generate {
+     GenerateStream {
         prompt: String,
         system_prompt: Option<String>,
         max_new_tokens: usize,
@@ -41,6 +40,16 @@ enum WorkerCmd {
         top_p: f32,
         repetition_penalty: f32,
         tx: mpsc::Sender<LegacyStreamMsg>,
+    },
+    GenerateComplete {
+        prompt: String,
+        system_prompt: Option<String>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        repetition_penalty: f32,
+        resp_tx: oneshot::Sender<Result<String, String>>,
     },
     OpenAiStream {
         id: String,
@@ -82,6 +91,8 @@ struct AppState {
 struct GenerateRequest {
     prompt: String,
     system_prompt: Option<String>,
+    #[serde(default)]
+    stream: bool,
     #[serde(default = "default_max_tokens")]
     max_new_tokens: usize,
     #[serde(default = "default_temp")]
@@ -92,6 +103,12 @@ struct GenerateRequest {
     top_p: f32,
     #[serde(default = "default_rep_penalty")]
     repetition_penalty: f32,
+}
+
+#[derive(Serialize)]
+struct GenerateResponse {
+    model: String,
+    response: String,
 }
 
 // ============================================================================
@@ -280,7 +297,7 @@ fn spawn_inference_worker(
 
         while let Some(cmd) = rx.blocking_recv() {
             match cmd {
-                WorkerCmd::Generate {
+                WorkerCmd::GenerateStream {
                     prompt,
                     system_prompt,
                     max_new_tokens,
@@ -308,6 +325,28 @@ fn spawn_inference_worker(
                             let _ = tx.blocking_send(LegacyStreamMsg::Error(e));
                         }
                     }
+                }
+
+                WorkerCmd::GenerateComplete {
+                    prompt,
+                    system_prompt,
+                    max_new_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    repetition_penalty,
+                    resp_tx,
+                } => {
+                    let res = model.generate(
+                        &prompt,
+                        system_prompt.as_deref(),
+                        max_new_tokens,
+                        temperature,
+                        top_k,
+                        top_p,
+                        repetition_penalty,
+                    );
+                    let _ = resp_tx.send(res);
                 }
 
                 WorkerCmd::OpenAiStream {
@@ -480,13 +519,41 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<OpenAiModelsRes
 async fn generate_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GenerateRequest>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let (tx, rx) = mpsc::channel(64);
-    let _ = tx.try_send(LegacyStreamMsg::Status("queued"));
+) -> Result<Response, StatusCode> {
+    if req.stream {
+        let (tx, rx) = mpsc::channel(64);
+        let _ = tx.try_send(LegacyStreamMsg::Status("queued"));
 
+        state
+            .tx
+            .try_send(WorkerCmd::GenerateStream {
+                prompt: req.prompt,
+                system_prompt: req.system_prompt,
+                max_new_tokens: req.max_new_tokens,
+                temperature: req.temperature,
+                top_k: req.top_k,
+                top_p: req.top_p,
+                repetition_penalty: req.repetition_penalty,
+                tx,
+            })
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+
+        let stream = ReceiverStream::new(rx).map(|msg| match msg {
+            LegacyStreamMsg::Status(s) => Ok::<Event, Infallible>(Event::default().event("status").data(s)),
+            LegacyStreamMsg::Token(t) => Ok(Event::default().event("token").data(t)),
+            LegacyStreamMsg::Error(e) => Ok(Event::default().event("error").data(e)),
+            LegacyStreamMsg::Done => Ok(Event::default().event("done").data("[DONE]")),
+        });
+
+        return Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response());
+    }
+
+    let (resp_tx, resp_rx) = oneshot::channel();
     state
         .tx
-        .try_send(WorkerCmd::Generate {
+        .try_send(WorkerCmd::GenerateComplete {
             prompt: req.prompt,
             system_prompt: req.system_prompt,
             max_new_tokens: req.max_new_tokens,
@@ -494,18 +561,20 @@ async fn generate_handler(
             top_k: req.top_k,
             top_p: req.top_p,
             repetition_penalty: req.repetition_penalty,
-            tx,
+            resp_tx,
         })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-    let stream = ReceiverStream::new(rx).map(|msg| match msg {
-        LegacyStreamMsg::Status(s) => Ok(Event::default().event("status").data(s)),
-        LegacyStreamMsg::Token(t) => Ok(Event::default().event("token").data(t)),
-        LegacyStreamMsg::Error(e) => Ok(Event::default().event("error").data(e)),
-        LegacyStreamMsg::Done => Ok(Event::default().event("done").data("[DONE]")),
-    });
+    let text = resp_rx
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(Json(GenerateResponse {
+        model: state.model_id.clone(),
+        response: text,
+    })
+    .into_response())
 }
 
 async fn openai_chat_completions(
