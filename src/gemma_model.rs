@@ -502,6 +502,7 @@ impl Gemma3RustFast {
     /// Surcouche CLI conservant ton comportement interactif.
     pub fn chat(
         &mut self,
+        system_prompt: Option<&str>,
         max_context_len: usize,
         max_new_tokens: usize,
         temperature: f32,
@@ -540,7 +541,7 @@ impl Gemma3RustFast {
             match self.chat_turn(
                 &mut session,
                 input,
-                None,
+                system_prompt,
                 max_new_tokens,
                 temperature,
                 top_k,

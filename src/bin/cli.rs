@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Résultat de la génération : {}", result);
 
-    let chat =model.chat(max_context_len, max_new_tokens, temperature, top_k, top_p, repetition_penalty);
+    let _ =model.chat(Some("Sois bref"),max_context_len, max_new_tokens, temperature, top_k, top_p, repetition_penalty);
 
     Ok(())
 }
