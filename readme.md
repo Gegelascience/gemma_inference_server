@@ -1,3 +1,16 @@
+# gemma_inference_server
+
+Exemple d inference sans gpu (gemma 3 1b)
+
+lancement (mode release pour les perfs)
+
+pour le mode cli
+cargo run --release cli
+
+pour le mode serveur
+
+cargo run --release server
+
 endpoints openai compatible
 
 POST /v1/chat/completions
