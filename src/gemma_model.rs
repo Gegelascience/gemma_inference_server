@@ -15,6 +15,13 @@ pub struct Gemma3RustFast {
     pub theta_cache: Vec<f32>,
 }
 
+pub struct ChatSession {
+    pub cache: KVCache,
+    pub all_tokens: Vec<usize>,
+    pub is_first_turn: bool,
+    pub max_context_len: usize,
+}
+
 impl Gemma3RustFast {
     pub fn new<P: AsRef<Path>>(model_dir: P) -> Result<Self, Box<dyn std::error::Error>> {
         let base_dir = model_dir.as_ref();
@@ -369,7 +376,130 @@ impl Gemma3RustFast {
         Ok(final_output)
     }
 
-    /// Boucle de conversation interactive réutilisant le même KVCache d'un tour à l'autre.
+    pub fn new_chat_session(&self, max_context_len: usize) -> ChatSession {
+        ChatSession {
+            cache: self.create_cache(max_context_len),
+            all_tokens: Vec::new(),
+            is_first_turn: true,
+            max_context_len,
+        }
+    }
+
+    /// Exécute un seul tour de chat en réutilisant le KVCache de la session.
+    /// `on_token` retourne `false` pour interrompre la génération (ex. client déconnecté).
+    pub fn chat_turn<F>(
+        &mut self,
+        session: &mut ChatSession,
+        user_input: &str,
+        system_prompt: Option<&str>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        repetition_penalty: f32,
+        mut on_token: F,
+    ) -> Result<String, String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let user_input = user_input.trim();
+        if user_input.is_empty() {
+            return Ok(String::new());
+        }
+
+        // Formatage du tour (system_prompt uniquement au 1er tour si présent)
+        let formatted = if session.is_first_turn {
+            session.is_first_turn = false;
+            match system_prompt {
+                Some(sys) if !sys.trim().is_empty() => format!(
+                    "<start_of_turn>user\n{}\n\n{}<end_of_turn>\n<start_of_turn>model\n",
+                    sys.trim(),
+                    user_input
+                ),
+                _ => format!(
+                    "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
+                    user_input
+                ),
+            }
+        } else {
+            format!(
+                "<end_of_turn>\n<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
+                user_input
+            )
+        };
+
+        // BOS uniquement au tout premier tour (quand all_tokens est vide)
+        let add_bos = session.all_tokens.is_empty();
+        let turn_tokens = self.tokenizer.encode(&formatted, add_bos);
+
+        if turn_tokens.is_empty() {
+            return Ok(String::new());
+        }
+
+        // Garde-fou capacité cache avant le prefill du tour
+        if session.cache.seq_len + turn_tokens.len() >= session.max_context_len {
+            return Err("Limite de contexte atteinte avant le prefill du tour".to_string());
+        }
+
+        session.all_tokens.extend_from_slice(&turn_tokens);
+        let mut logits = self.forward(&turn_tokens, &mut session.cache)?;
+
+        let mut stream = StreamDecoder::new(&self.tokenizer, true);
+        let mut full_response = String::new();
+        let mut hit_eos = false;
+
+        for _ in 0..max_new_tokens {
+            if session.cache.seq_len >= session.max_context_len {
+                break;
+            }
+
+            let next_token = sample_token(
+                &logits,
+                &session.all_tokens,
+                temperature,
+                top_k,
+                top_p,
+                repetition_penalty,
+            );
+
+            // 106 = <end_of_turn> chez Gemma (à vérifier selon tokenizer si besoin)
+            if next_token == self.tokenizer.eos_token_id || next_token == 106 {
+                hit_eos = true;
+                if session.cache.seq_len < session.max_context_len {
+                    let _ = self.forward(&[next_token], &mut session.cache);
+                    session.all_tokens.push(next_token);
+                }
+                break;
+            }
+
+            session.all_tokens.push(next_token);
+            let chunk = stream.push(next_token, false);
+            if !chunk.is_empty() {
+                full_response.push_str(&chunk);
+                if !on_token(&chunk) {
+                    return Ok(full_response);
+                }
+            }
+
+            logits = self.forward(&[next_token], &mut session.cache)?;
+        }
+
+        let end_chunk = stream.flush(false);
+        if !end_chunk.is_empty() {
+            full_response.push_str(&end_chunk);
+            let _ = on_token(&end_chunk);
+        }
+
+        // Si on a atteint max_new_tokens sans EOS, on enregistre un <end_of_turn> logique
+        // dans all_tokens pour garder la cohérence de la pénalité de répétition
+        if !hit_eos {
+            session.all_tokens.push(106);
+        }
+
+        Ok(full_response)
+    }
+
+    /// Surcouche CLI conservant ton comportement interactif.
     pub fn chat(
         &mut self,
         max_context_len: usize,
@@ -379,10 +509,9 @@ impl Gemma3RustFast {
         top_p: f32,
         repetition_penalty: f32,
     ) -> Result<(), String> {
-        let mut cache = self.create_cache(max_context_len);
-        let mut all_tokens: Vec<usize> = Vec::new();
-        let mut is_first_turn = true;
+        let mut session = self.new_chat_session(max_context_len);
         println!("Mode chat démarré ('exit' pour quitter, 'reset' pour vider le cache).");
+
         loop {
             print!("\nVous : ");
             let _ = io::stdout().flush();
@@ -390,68 +519,44 @@ impl Gemma3RustFast {
             if io::stdin().read_line(&mut user_input).is_err() {
                 break;
             }
-            let user_input = user_input.trim();
-            if user_input.is_empty() {
+            let input = user_input.trim();
+            if input.is_empty() {
                 continue;
             }
-            if user_input.eq_ignore_ascii_case("exit") || user_input.eq_ignore_ascii_case("quit") {
+            if input.eq_ignore_ascii_case("exit") || input.eq_ignore_ascii_case("quit") {
                 break;
             }
-            if user_input.eq_ignore_ascii_case("reset") {
-                cache.reset();
-                all_tokens.clear();
-                is_first_turn = true;
+            if input.eq_ignore_ascii_case("reset") {
+                session.cache.reset();
+                session.all_tokens.clear();
+                session.is_first_turn = true;
                 println!("[Cache réinitialisé]");
                 continue;
             }
-            let formatted = if is_first_turn {
-                is_first_turn = false;
-                format!(
-                    "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
-                    user_input
-                )
-            } else {
-                format!(
-                    "\n<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n",
-                    user_input
-                )
-            };
-            let turn_tokens = self.tokenizer.encode(&formatted, false);
-            all_tokens.extend_from_slice(&turn_tokens);
-            let mut logits = self.forward(&turn_tokens, &mut cache)?;
-            let mut stream = StreamDecoder::new(&self.tokenizer, true);
+
             print!("Gemma : ");
             let _ = io::stdout().flush();
-            for _ in 0..max_new_tokens {
-                if cache.seq_len >= max_context_len {
-                    println!("\n[Limite de contexte atteinte]");
-                    break;
-                }
-                let next_token = sample_token(
-                    &logits,
-                    &all_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    repetition_penalty,
-                );
-                if next_token == self.tokenizer.eos_token_id || next_token == 106 {
-                    // Enregistrement du token de fin de tour dans le cache
-                    let _ = self.forward(&[next_token], &mut cache);
-                    all_tokens.push(next_token);
-                    break;
-                }
-                all_tokens.push(next_token);
-                let chunk = stream.push(next_token, false);
-                if !chunk.is_empty() {
+
+            match self.chat_turn(
+                &mut session,
+                input,
+                None,
+                max_new_tokens,
+                temperature,
+                top_k,
+                top_p,
+                repetition_penalty,
+                |chunk| {
                     print!("{}", chunk);
                     let _ = io::stdout().flush();
-                }
-                logits = self.forward(&[next_token], &mut cache)?;
+                    true
+                },
+            ) {
+                Ok(_) => println!(),
+                Err(e) => println!("\n[Erreur : {}]", e),
             }
-            let end_chunk = stream.flush(false);
-            println!("{}", end_chunk);
         }
+
         Ok(())
     }
 }

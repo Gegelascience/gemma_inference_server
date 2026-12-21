@@ -1,7 +1,4 @@
-mod cache_kv;
-mod gemma_model;
-mod tokener;
-mod utils;
+use gemma_inference_server::gemma_model::Gemma3RustFast;
 
 use std::sync::Arc;
 
@@ -12,7 +9,7 @@ use axum::{
     Json, Router,
 };
 
-use gemma_model::Gemma3RustFast;
+//use gemma_model::Gemma3RustFast;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -141,28 +138,7 @@ async fn generate_handler(
     Ok(Json(GenerateResponse { result }))
 }
 
-/*fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // --- Exécution ---
-    // Remplacez par le chemin local de votre modèle (ex: "../../../modelsIA/gemma3_1b")
-    let model_path = "../../modelsIA/gemma3_1b";
 
-    let mut model = Gemma3RustFast::new(model_path)?;
-    println!("Modèle Gemma 3 chargé avec succès !");
-
-    let result = model.generate(
-        "Quelle est la capitale de la France ?",
-        Some("Sois bref et précis."), // system_prompt
-        60,   // max_new_tokens
-        0.7,  // temperature
-        50,   // top_k
-        0.9,  // top_p
-        1.1,  // repetition_penalty
-    )?;
-
-    println!("Résultat de la génération : {}", result);
-
-    Ok(())
-}*/
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
