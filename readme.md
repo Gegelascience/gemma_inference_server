@@ -5,11 +5,11 @@ Exemple d inference sans gpu (gemma 3 1b)
 lancement (mode release pour les perfs)
 
 pour le mode cli
-cargo run --release cli
+cargo run --release --bin cli
 
 pour le mode serveur
 
-cargo run --release server
+cargo run --release --bin server
 
 endpoints openai compatible
 
