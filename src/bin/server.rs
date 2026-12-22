@@ -883,8 +883,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/chat/completions", post(openai_chat_completions))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
-    println!("Serveur Axum prêt sur http://0.0.0.0:3000");
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:4000").await?;
+    println!("Serveur Axum prêt sur http://0.0.0.0:4000");
     axum::serve(listener, app).await?;
     Ok(())
 }
