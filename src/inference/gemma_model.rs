@@ -1,6 +1,6 @@
-use crate::cache_kv::KVCache;
-use crate::tokener::Gemma3Tokenizer;
-use crate::utils::{load_safetensors_bf16_to_fp32, sample_token, ModelConfig, StreamDecoder};
+use crate::inference::cache_kv::KVCache;
+use crate::inference::tokener::Gemma3Tokenizer;
+use crate::inference::utils::{load_safetensors_bf16_to_fp32, sample_token, ModelConfig, StreamDecoder};
 use ndarray::{s, Array1, Array2, Array3, ArrayD, ArrayView1, ArrayView2, ArrayView3, Axis, Ix1, Ix2};
 use std::collections::HashMap;
 use std::f32::consts::PI;

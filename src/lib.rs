@@ -1,6 +1,3 @@
-pub mod cache_kv;
-pub mod gemma_model;
-pub mod tokener;
-pub mod utils;
+pub mod inference;
 
-pub use gemma_model::{ChatSession, Gemma3RustFast};
+pub use inference::gemma_model::{ChatSession, Gemma3RustFast};

@@ -1,6 +1,6 @@
 
 
-use gemma_inference_server::gemma_model::Gemma3RustFast;
+use gemma_inference_server::inference::Gemma3RustFast;
 
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

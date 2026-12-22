@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use crate::utils::ByteTokenizer;
+use crate::inference::utils::ByteTokenizer;
 
 
 /// Tokenizer BPE pur Rust lisant directement le fichier tokenizer.json de Gemma 3.
