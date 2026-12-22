@@ -869,6 +869,7 @@ async fn openai_chat_completions(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = dotenvy::dotenv();
     let model_path = std::env::var("MODEL_PATH")
         .unwrap_or_else(|_| "../../modelsIA/gemma3_1b".to_string());
     let model_id = std::env::var("MODEL_ID").unwrap_or_else(|_| "gemma3-1b".to_string());

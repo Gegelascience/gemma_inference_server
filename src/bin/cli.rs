@@ -6,7 +6,8 @@ use gemma_inference_server::inference::Gemma3RustFast;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --- Exécution ---
     // Remplacez par le chemin local de votre modèle (ex: "../../../modelsIA/gemma3_1b")
-    let model_path = "../../modelsIA/gemma3_1b";
+    let _ = dotenvy::dotenv();
+    let model_path = std::env::var("MODEL_PATH").unwrap();
 
     let mut model = Gemma3RustFast::new(model_path)?;
     println!("Modèle Gemma 3 chargé avec succès !");

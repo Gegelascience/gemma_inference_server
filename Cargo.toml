@@ -16,6 +16,7 @@ path = "src/bin/server.rs"
 
 [dependencies]
 axum = "0.8.9"
+dotenvy = "0.15.7"
 half = "2.7.1"
 ndarray = "0.17.2"
 rand = "0.10.5"
