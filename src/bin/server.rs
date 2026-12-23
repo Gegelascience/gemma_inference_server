@@ -14,14 +14,13 @@ use axum::{
 };
 use gemma_inference_server::{Gemma3RustFast};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use gemma_inference_server::openai_api_compatible::openai_dto::{
-    ChatMessage, OpenAiChatChunk, OpenAiChunkChoice, OpenAiChunkDelta, OpenAiChatResponse,
+    OpenAiChatChunk, OpenAiChunkChoice, OpenAiChunkDelta, OpenAiChatResponse,
     OpenAiChoice, OpenAiMessage, OpenAiModelsResponse, OpenAiModelCard, OpenAiUsage,
-    ToolDef,OpenAiChatRequest
+    ToolDef,OpenAiChatRequest,OpenAiCmd
 };
 
 use gemma_inference_server::openai_api_compatible::utils::{
@@ -66,36 +65,7 @@ enum LegacyCmd {
     }
 }
 
-enum OpenAiCmd {
-    OpenAiStream {
-        id: String,
-        created: u64,
-        model: String,
-        messages: Vec<ChatMessage>,
-        tools:Vec<ToolDef>,
-        tool_choice:Option<Value>,
-        max_tokens: usize,
-        temperature: f32,
-        top_k: usize,
-        top_p: f32,
-        repetition_penalty: f32,
-        sse_tx: mpsc::Sender<String>,
-    },
-    OpenAiComplete {
-        id: String,
-        created: u64,
-        model: String,
-        messages: Vec<ChatMessage>,
-        tools:Vec<ToolDef>,
-        tool_choice:Option<Value>,
-        max_tokens: usize,
-        temperature: f32,
-        top_k: usize,
-        top_p: f32,
-        repetition_penalty: f32,
-        resp_tx: oneshot::Sender<Result<OpenAiChatResponse, String>>,
-    }
-}
+
 
 #[derive(Clone)]
 struct AppState {

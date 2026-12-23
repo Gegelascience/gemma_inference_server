@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use crate::openai_api_compatible::utils::{default_max_tokens, default_temp, default_top_k, default_top_p, default_rep_penalty};
 
+use tokio::sync::{mpsc, oneshot};
 // ============================================================================
 // DTOs OpenAI /v1/chat/completions
 // ============================================================================
@@ -145,3 +146,34 @@ pub struct OpenAiModelsResponse {
     pub data: Vec<OpenAiModelCard>,
 }
 
+
+pub enum OpenAiCmd {
+    OpenAiStream {
+        id: String,
+        created: u64,
+        model: String,
+        messages: Vec<ChatMessage>,
+        tools:Vec<ToolDef>,
+        tool_choice:Option<Value>,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        repetition_penalty: f32,
+        sse_tx: mpsc::Sender<String>,
+    },
+    OpenAiComplete {
+        id: String,
+        created: u64,
+        model: String,
+        messages: Vec<ChatMessage>,
+        tools:Vec<ToolDef>,
+        tool_choice:Option<Value>,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        repetition_penalty: f32,
+        resp_tx: oneshot::Sender<Result<OpenAiChatResponse, String>>,
+    }
+}
