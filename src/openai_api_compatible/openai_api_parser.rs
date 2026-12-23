@@ -7,8 +7,9 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
-use crate::openai_api_compatible::openai_dto::{ChatMessage, ToolCall, ToolDef};
+use crate::openai_api_compatible::openai_dto::{ChatMessage, OpenAiChatChunk, OpenAiChunkChoice, OpenAiChunkDelta, ToolCall, ToolDef};
 
     
 #[derive(Deserialize)]
@@ -123,4 +124,33 @@ pub fn format_messages_gemma(
     };
 
     (system_prompt, prompt)
+}
+
+
+pub fn emit_openai_final_chunk(
+    sse_tx: &mpsc::Sender<String>,
+    id: String,
+    created: u64,
+    model_name: String,
+    finish_reason: &'static str,
+) {
+    let final_chunk = OpenAiChatChunk {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model: model_name,
+        choices: vec![OpenAiChunkChoice {
+            index: 0,
+            delta: OpenAiChunkDelta {
+                role: None,
+                content: None,
+                tool_calls: None,
+            },
+            finish_reason: Some(finish_reason),
+        }],
+    };
+    if let Ok(json) = serde_json::to_string(&final_chunk) {
+        let _ = sse_tx.blocking_send(json);
+    }
+    let _ = sse_tx.blocking_send("[DONE]".to_string());
 }

@@ -30,7 +30,7 @@ use gemma_inference_server::openai_api_compatible::utils::{
 };
 
 use gemma_inference_server::openai_api_compatible::openai_api_parser::{
-    format_messages_gemma, parse_tool_calls,
+    format_messages_gemma, parse_tool_calls, emit_openai_final_chunk
 };
 
 // ============================================================================
@@ -444,33 +444,7 @@ fn spawn_inference_worker(
     Ok(())
 }
 
-fn emit_openai_final_chunk(
-    sse_tx: &mpsc::Sender<String>,
-    id: String,
-    created: u64,
-    model_name: String,
-    finish_reason: &'static str,
-) {
-    let final_chunk = OpenAiChatChunk {
-        id,
-        object: "chat.completion.chunk",
-        created,
-        model: model_name,
-        choices: vec![OpenAiChunkChoice {
-            index: 0,
-            delta: OpenAiChunkDelta {
-                role: None,
-                content: None,
-                tool_calls: None,
-            },
-            finish_reason: Some(finish_reason),
-        }],
-    };
-    if let Ok(json) = serde_json::to_string(&final_chunk) {
-        let _ = sse_tx.blocking_send(json);
-    }
-    let _ = sse_tx.blocking_send("[DONE]".to_string());
-}
+
 
 // ============================================================================
 // Handlers Axum
