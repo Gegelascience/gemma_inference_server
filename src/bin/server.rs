@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration};
@@ -13,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use gemma_inference_server::{ChatSession, Gemma3RustFast};
+use gemma_inference_server::{Gemma3RustFast};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -145,8 +144,7 @@ fn spawn_inference_worker(
     println!("Modèle chargé une seule fois (partagé /generate & /v1/chat/completions).");
 
     std::thread::spawn(move || {
-        // Optionnel : cache de sessions par clé de préfixe si tu veux éviter un re-prefill complet
-        let mut _prefix_sessions: HashMap<u64, ChatSession> = HashMap::new();
+
 
         while let Some(cmd) = rx.blocking_recv() {
             match cmd {
