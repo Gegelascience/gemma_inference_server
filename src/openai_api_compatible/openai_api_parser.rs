@@ -10,7 +10,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::openai_api_compatible::openai_dto::{ChatMessage, OpenAiChatChunk, OpenAiChunkChoice, OpenAiChunkDelta, ToolCall, ToolDef};
-
+use crate::openai_api_compatible::utils::send_sync;
     
 #[derive(Deserialize)]
 struct RawToolCallsEnvelope {
@@ -127,6 +127,9 @@ pub fn format_messages_gemma(
 }
 
 
+
+
+
 pub fn emit_openai_final_chunk(
     sse_tx: &mpsc::Sender<String>,
     id: String,
@@ -150,7 +153,7 @@ pub fn emit_openai_final_chunk(
         }],
     };
     if let Ok(json) = serde_json::to_string(&final_chunk) {
-        let _ = sse_tx.blocking_send(json);
+        let _ = send_sync(sse_tx,json);
     }
-    let _ = sse_tx.blocking_send("[DONE]".to_string());
+    let _ = send_sync(sse_tx,"[DONE]".to_string());
 }
