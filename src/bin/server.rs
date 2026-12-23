@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration};
 
 use axum::{
     extract::State,
@@ -19,6 +19,15 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
+use gemma_inference_server::openai_api_compatible::openai_dto::{
+    ChatMessage, OpenAiChatChunk, OpenAiChunkChoice, OpenAiChunkDelta, OpenAiChatResponse,
+    OpenAiChoice, OpenAiMessage, OpenAiModelsResponse, OpenAiModelCard, OpenAiUsage, ToolCall,
+    ToolDef,OpenAiChatRequest
+};
+
+use gemma_inference_server::openai_api_compatible::utils::{
+    default_max_tokens, default_temp, default_top_k, default_top_p, default_rep_penalty, now_unix_secs,
+};
 
 // ============================================================================
 // Commandes & canaux vers le worker unique
@@ -116,161 +125,7 @@ struct GenerateResponse {
     response: String,
 }
 
-// ============================================================================
-// DTOs OpenAI /v1/chat/completions
-// ============================================================================
 
-
-
-#[derive(Serialize, Deserialize, Clone)]
-struct FunctionDef {
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parameters: Option<Value>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct ToolDef {
-    #[serde(rename = "type")]
-    kind: String, // "function"
-    function: FunctionDef,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct ToolCallFunction {
-    name: String,
-    arguments: String, // JSON sérialisé en string (format OpenAI)
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct ToolCall {
-    id: String,
-    #[serde(rename = "type")]
-    kind: String, // "function"
-    function: ToolCallFunction,
-}
-
-
-#[derive(Deserialize, Clone)]
-struct ChatMessage {
-    role: String, // "system" | "user" | "assistant" | "tool"
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_call_id: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<ToolCall>>,
-}
-
-
-#[derive(Deserialize)]
-struct OpenAiChatRequest {
-    model: Option<String>,
-    messages: Vec<ChatMessage>,
-    #[serde(default)]
-    tools: Vec<ToolDef>,
-    #[serde(default)]
-    tool_choice: Option<serde_json::Value>,
-    #[serde(default)]
-    stream: bool,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
-    #[serde(default = "default_temp")]
-    temperature: f32,
-    #[serde(default = "default_top_k")]
-    top_k: usize,
-    #[serde(default = "default_top_p")]
-    top_p: f32,
-    #[serde(default = "default_rep_penalty")]
-    repetition_penalty: f32,
-}
-
-#[derive(Serialize)]
-struct OpenAiChunkDelta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    role: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ToolCall>>,
-}
-
-#[derive(Serialize)]
-struct OpenAiChunkChoice {
-    index: usize,
-    delta: OpenAiChunkDelta,
-    finish_reason: Option<&'static str>,
-}
-
-#[derive(Serialize)]
-struct OpenAiChatChunk {
-    id: String,
-    object: &'static str,
-    created: u64,
-    model: String,
-    choices: Vec<OpenAiChunkChoice>,
-}
-
-#[derive(Serialize)]
-struct OpenAiMessage {
-    role: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ToolCall>>,
-}
-
-#[derive(Serialize)]
-struct OpenAiChoice {
-    index: usize,
-    message: OpenAiMessage,
-    finish_reason: &'static str,
-}
-
-#[derive(Serialize)]
-struct OpenAiUsage {
-    prompt_tokens: usize,
-    completion_tokens: usize,
-    total_tokens: usize,
-}
-
-#[derive(Serialize)]
-struct OpenAiChatResponse {
-    id: String,
-    object: &'static str,
-    created: u64,
-    model: String,
-    choices: Vec<OpenAiChoice>,
-    usage: OpenAiUsage,
-}
-
-#[derive(Serialize)]
-struct OpenAiModelCard {
-    id: String,
-    object: &'static str,
-    owned_by: &'static str,
-}
-
-#[derive(Serialize)]
-struct OpenAiModelsResponse {
-    object: &'static str,
-    data: Vec<OpenAiModelCard>,
-}
-
-fn default_max_tokens() -> usize { 256 }
-fn default_temp() -> f32 { 0.7 }
-fn default_top_k() -> usize { 50 }
-fn default_top_p() -> f32 { 0.9 }
-fn default_rep_penalty() -> f32 { 1.1 }
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 
 // ============================================================================
 // Formatage Gemma pour /v1/chat/completions
