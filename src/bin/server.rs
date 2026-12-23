@@ -43,8 +43,8 @@ enum LegacyStreamMsg {
     Done,
 }
 
-enum WorkerCmd {
-     GenerateStream {
+enum LegacyCmd {
+    GenerateStream {
         prompt: String,
         system_prompt: Option<String>,
         max_new_tokens: usize,
@@ -63,7 +63,10 @@ enum WorkerCmd {
         top_p: f32,
         repetition_penalty: f32,
         resp_tx: oneshot::Sender<Result<String, String>>,
-    },
+    }
+}
+
+enum OpenAiCmd {
     OpenAiStream {
         id: String,
         created: u64,
@@ -91,12 +94,13 @@ enum WorkerCmd {
         top_p: f32,
         repetition_penalty: f32,
         resp_tx: oneshot::Sender<Result<OpenAiChatResponse, String>>,
-    },
+    }
 }
 
 #[derive(Clone)]
 struct AppState {
-    tx: mpsc::Sender<WorkerCmd>,
+    tx_legacy: mpsc::Sender<LegacyCmd>,
+    tx_openai: mpsc::Sender<OpenAiCmd>,
     model_id: String,
 }
 
@@ -136,307 +140,325 @@ struct GenerateResponse {
 // Worker unique : 1 chargement modèle, 2 APIs
 // ============================================================================
 
+
+
+
 fn spawn_inference_worker(
     model_path: String,
-    mut rx: mpsc::Receiver<WorkerCmd>,
+    mut rx_legacy: mpsc::Receiver<LegacyCmd>,
+    mut rx_openai: mpsc::Receiver<OpenAiCmd>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut model = Gemma3RustFast::new(&model_path)?;
     println!("Modèle chargé une seule fois (partagé /generate & /v1/chat/completions).");
 
+    let handle = tokio::runtime::Handle::current();
+
     std::thread::spawn(move || {
 
-
-        while let Some(cmd) = rx.blocking_recv() {
-            match cmd {
-                WorkerCmd::GenerateStream {
-                    prompt,
-                    system_prompt,
-                    max_new_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    repetition_penalty,
-                    tx,
-                } => {
-                    let _ = tx.blocking_send(LegacyStreamMsg::Status("generating"));
-                    match model.generate(
-                        &prompt,
-                        system_prompt.as_deref(),
-                        max_new_tokens,
-                        temperature,
-                        top_k,
-                        top_p,
-                        repetition_penalty,
-                    ) {
-                        Ok(text) => {
-                            let _ = tx.blocking_send(LegacyStreamMsg::Token(text));
-                            let _ = tx.blocking_send(LegacyStreamMsg::Done);
-                        }
-                        Err(e) => {
-                            let _ = tx.blocking_send(LegacyStreamMsg::Error(e));
-                        }
-                    }
-                }
-
-                WorkerCmd::GenerateComplete {
-                    prompt,
-                    system_prompt,
-                    max_new_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    repetition_penalty,
-                    resp_tx,
-                } => {
-                    let res = model.generate(
-                        &prompt,
-                        system_prompt.as_deref(),
-                        max_new_tokens,
-                        temperature,
-                        top_k,
-                        top_p,
-                        repetition_penalty,
-                    );
-                    let _ = resp_tx.send(res);
-                }
-
-                WorkerCmd::OpenAiStream {
-                    id,
-                    created,
-                    model: model_name,
-                    messages,
-                    tools,
-                    tool_choice,
-                    max_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    repetition_penalty,
-                    sse_tx,
-                } => {
-                    let tools_disabled = matches!(
-                        tool_choice.as_ref().and_then(|v| v.as_str()),
-                        Some("none")
-                    );
-                    let effective_tools: &[ToolDef] = if tools_disabled { &[] } else { &tools };
-
-                    let (system_prompt, formatted) =
-                        format_messages_gemma(&messages, effective_tools);
-
-                    // Premier chunk : annonce du rôle assistant
-                    let first = OpenAiChatChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk",
-                        created,
-                        model: model_name.clone(),
-                        choices: vec![OpenAiChunkChoice {
-                            index: 0,
-                            delta: OpenAiChunkDelta {
-                                role: Some("assistant"),
-                                content: None,
-                                tool_calls: None,
-                            },
-                            finish_reason: None,
-                        }],
-                    };
-                    if let Ok(json) = serde_json::to_string(&first) {
-                        if sse_tx.blocking_send(json).is_err() {
-                            continue;
-                        }
-                    }
-
-                    let mut session = model.new_chat_session(4096);
-
-                    if !effective_tools.is_empty() {
-                        // Avec tools : on bufferise pour vérifier si le 1B a émis un tool_call JSON
-                        let mut full_text = String::new();
-                        let res = model.chat_turn(
-                            &mut session,
-                            &formatted,
-                            system_prompt.as_deref(),
-                            max_tokens,
-                            temperature,
-                            top_k,
-                            top_p,
-                            repetition_penalty,
-                            |chunk| {
-                                full_text.push_str(chunk);
-                                true
-                            },
-                        );
-
-                        match res {
-                            Ok(_) => {
-                                if let Some(calls) = parse_tool_calls(&full_text, effective_tools) {
-                                    let tool_chunk = OpenAiChatChunk {
-                                        id: id.clone(),
-                                        object: "chat.completion.chunk",
-                                        created,
-                                        model: model_name.clone(),
-                                        choices: vec![OpenAiChunkChoice {
-                                            index: 0,
-                                            delta: OpenAiChunkDelta {
-                                                role: None,
-                                                content: None,
-                                                tool_calls: Some(calls),
-                                            },
-                                            finish_reason: None,
-                                        }],
-                                    };
-                                    if let Ok(json) = serde_json::to_string(&tool_chunk) {
-                                        let _ = sse_tx.blocking_send(json);
+        handle.block_on(async move {
+            loop {
+                tokio::select! {
+                    Some(job) = rx_legacy.recv() => {
+                        match job {
+                            LegacyCmd::GenerateStream {
+                                prompt,
+                                system_prompt,
+                                max_new_tokens,
+                                temperature,
+                                top_k,
+                                top_p,
+                                repetition_penalty,
+                                tx,
+                            } => {
+                                let _ = tx.blocking_send(LegacyStreamMsg::Status("generating"));
+                                match model.generate(
+                                    &prompt,
+                                    system_prompt.as_deref(),
+                                    max_new_tokens,
+                                    temperature,
+                                    top_k,
+                                    top_p,
+                                    repetition_penalty,
+                                ) {
+                                    Ok(text) => {
+                                        let _ = tx.blocking_send(LegacyStreamMsg::Token(text));
+                                        let _ = tx.blocking_send(LegacyStreamMsg::Done);
                                     }
-                                    emit_openai_final_chunk(&sse_tx, id, created, model_name, "tool_calls");
-                                    return;
-                                }
-
-                                // Pas de tool_call valide : on émet le texte en un chunk (ou par morceaux)
-                                if !full_text.is_empty() {
-                                    let text_chunk = OpenAiChatChunk {
-                                        id: id.clone(),
-                                        object: "chat.completion.chunk",
-                                        created,
-                                        model: model_name.clone(),
-                                        choices: vec![OpenAiChunkChoice {
-                                            index: 0,
-                                            delta: OpenAiChunkDelta {
-                                                role: None,
-                                                content: Some(full_text),
-                                                tool_calls: None,
-                                            },
-                                            finish_reason: None,
-                                        }],
-                                    };
-                                    if let Ok(json) = serde_json::to_string(&text_chunk) {
-                                        let _ = sse_tx.blocking_send(json);
+                                    Err(e) => {
+                                        let _ = tx.blocking_send(LegacyStreamMsg::Error(e));
                                     }
                                 }
-                                emit_openai_final_chunk(&sse_tx, id, created, model_name, "stop");
                             }
-                            Err(_) => {
-                                emit_openai_final_chunk(&sse_tx, id, created, model_name, "length");
+
+                            LegacyCmd::GenerateComplete {
+                                prompt,
+                                system_prompt,
+                                max_new_tokens,
+                                temperature,
+                                top_k,
+                                top_p,
+                                repetition_penalty,
+                                resp_tx,
+                            } => {
+                                let res = model.generate(
+                                    &prompt,
+                                    system_prompt.as_deref(),
+                                    max_new_tokens,
+                                    temperature,
+                                    top_k,
+                                    top_p,
+                                    repetition_penalty,
+                                );
+                                let _ = resp_tx.send(res);
                             }
                         }
-                        continue;
                     }
-
-                    // Sans tools : streaming direct token par token
-                    let res = model.chat_turn(
-                        &mut session,
-                        &formatted,
-                        system_prompt.as_deref(),
-                        max_tokens,
-                        temperature,
-                        top_k,
-                        top_p,
-                        repetition_penalty,
-                        |chunk| {
-                            let payload = OpenAiChatChunk {
-                                id: id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model_name.clone(),
-                                choices: vec![OpenAiChunkChoice {
-                                    index: 0,
-                                    delta: OpenAiChunkDelta {
-                                        role: None,
-                                        content: Some(chunk.to_string()),
-                                        tool_calls: None,
-                                    },
-                                    finish_reason: None,
-                                }],
-                            };
-                            match serde_json::to_string(&payload) {
-                                Ok(json) => sse_tx.blocking_send(json).is_ok(),
-                                Err(_) => false,
-                            }
-                        },
-                    );
-
-                    let finish_reason = if res.is_ok() { "stop" } else { "length" };
-                    emit_openai_final_chunk(&sse_tx, id, created, model_name, finish_reason);
-                }
-
-                WorkerCmd::OpenAiComplete {
-                    id,
-                    created,
-                    model: model_name,
-                    messages,
-                    tools,
-                    tool_choice,
-                    max_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    repetition_penalty,
-                    resp_tx,
-                } => {
-                    let tools_disabled = matches!(
-                        tool_choice.as_ref().and_then(|v| v.as_str()),
-                        Some("none")
-                    );
-                    let effective_tools: &[ToolDef] = if tools_disabled { &[] } else { &tools };
-
-                    let (system_prompt, formatted) =
-                        format_messages_gemma(&messages, effective_tools);
-                    let mut session = model.new_chat_session(4096);
-
-                    let res = model.chat_turn(
-                        &mut session,
-                        &formatted,
-                        system_prompt.as_deref(),
-                        max_tokens,
-                        temperature,
-                        top_k,
-                        top_p,
-                        repetition_penalty,
-                        |_| true,
-                    );
-
-                    let out = match res {
-                        Ok(raw_content) => {
-                            let prompt_tokens = session.all_tokens.len();
-                            let detected_calls = if effective_tools.is_empty() {
-                                None
-                            } else {
-                                parse_tool_calls(&raw_content, effective_tools)
-                            };
-
-                            let (content, tool_calls, finish_reason) =
-                                if let Some(calls) = detected_calls {
-                                    (None, Some(calls), "tool_calls")
-                                } else {
-                                    (Some(raw_content), None, "stop")
-                                };
-
-                            Ok(OpenAiChatResponse {
+                    Some(job) = rx_openai.recv() => {
+                        match job {
+                            OpenAiCmd::OpenAiStream {
                                 id,
-                                object: "chat.completion",
                                 created,
                                 model: model_name,
-                                choices: vec![OpenAiChoice {
-                                    index: 0,
-                                    message: OpenAiMessage {
-                                        role: "assistant",
-                                        content,
-                                        tool_calls,
-                                    },
-                                    finish_reason,
-                                }],
-                                usage: OpenAiUsage {
-                                    prompt_tokens,
-                                    completion_tokens: 0,
-                                    total_tokens: prompt_tokens,
-                                },
-                            })
-                        }
-                        Err(e) => Err(e),
-                    };
+                                messages,
+                                tools,
+                                tool_choice,
+                                max_tokens,
+                                temperature,
+                                top_k,
+                                top_p,
+                                repetition_penalty,
+                                sse_tx,
+                            } => {
+                                let tools_disabled = matches!(
+                                    tool_choice.as_ref().and_then(|v| v.as_str()),
+                                    Some("none")
+                                );
+                                let effective_tools: &[ToolDef] = if tools_disabled { &[] } else { &tools };
 
-                    let _ = resp_tx.send(out);
+                                let (system_prompt, formatted) =
+                                    format_messages_gemma(&messages, effective_tools);
+
+                                // Premier chunk : annonce du rôle assistant
+                                let first = OpenAiChatChunk {
+                                    id: id.clone(),
+                                    object: "chat.completion.chunk",
+                                    created,
+                                    model: model_name.clone(),
+                                    choices: vec![OpenAiChunkChoice {
+                                        index: 0,
+                                        delta: OpenAiChunkDelta {
+                                            role: Some("assistant"),
+                                            content: None,
+                                            tool_calls: None,
+                                        },
+                                        finish_reason: None,
+                                    }],
+                                };
+                                if let Ok(json) = serde_json::to_string(&first) {
+                                    if sse_tx.blocking_send(json).is_err() {
+                                        continue;
+                                    }
+                                }
+
+                                let mut session = model.new_chat_session(4096);
+
+                                if !effective_tools.is_empty() {
+                                    // Avec tools : on bufferise pour vérifier si le 1B a émis un tool_call JSON
+                                    let mut full_text = String::new();
+                                    let res = model.chat_turn(
+                                        &mut session,
+                                        &formatted,
+                                        system_prompt.as_deref(),
+                                        max_tokens,
+                                        temperature,
+                                        top_k,
+                                        top_p,
+                                        repetition_penalty,
+                                        |chunk| {
+                                            full_text.push_str(chunk);
+                                            true
+                                        },
+                                    );
+
+                                    match res {
+                                        Ok(_) => {
+                                            if let Some(calls) = parse_tool_calls(&full_text, effective_tools) {
+                                                let tool_chunk = OpenAiChatChunk {
+                                                    id: id.clone(),
+                                                    object: "chat.completion.chunk",
+                                                    created,
+                                                    model: model_name.clone(),
+                                                    choices: vec![OpenAiChunkChoice {
+                                                        index: 0,
+                                                        delta: OpenAiChunkDelta {
+                                                            role: None,
+                                                            content: None,
+                                                            tool_calls: Some(calls),
+                                                        },
+                                                        finish_reason: None,
+                                                    }],
+                                                };
+                                                if let Ok(json) = serde_json::to_string(&tool_chunk) {
+                                                    let _ = sse_tx.blocking_send(json);
+                                                }
+                                                emit_openai_final_chunk(&sse_tx, id, created, model_name, "tool_calls");
+                                                return;
+                                            }
+
+                                            // Pas de tool_call valide : on émet le texte en un chunk (ou par morceaux)
+                                            if !full_text.is_empty() {
+                                                let text_chunk = OpenAiChatChunk {
+                                                    id: id.clone(),
+                                                    object: "chat.completion.chunk",
+                                                    created,
+                                                    model: model_name.clone(),
+                                                    choices: vec![OpenAiChunkChoice {
+                                                        index: 0,
+                                                        delta: OpenAiChunkDelta {
+                                                            role: None,
+                                                            content: Some(full_text),
+                                                            tool_calls: None,
+                                                        },
+                                                        finish_reason: None,
+                                                    }],
+                                                };
+                                                if let Ok(json) = serde_json::to_string(&text_chunk) {
+                                                    let _ = sse_tx.blocking_send(json);
+                                                }
+                                            }
+                                            emit_openai_final_chunk(&sse_tx, id, created, model_name, "stop");
+                                        }
+                                        Err(_) => {
+                                            emit_openai_final_chunk(&sse_tx, id, created, model_name, "length");
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                // Sans tools : streaming direct token par token
+                                let res = model.chat_turn(
+                                    &mut session,
+                                    &formatted,
+                                    system_prompt.as_deref(),
+                                    max_tokens,
+                                    temperature,
+                                    top_k,
+                                    top_p,
+                                    repetition_penalty,
+                                    |chunk| {
+                                        let payload = OpenAiChatChunk {
+                                            id: id.clone(),
+                                            object: "chat.completion.chunk",
+                                            created,
+                                            model: model_name.clone(),
+                                            choices: vec![OpenAiChunkChoice {
+                                                index: 0,
+                                                delta: OpenAiChunkDelta {
+                                                    role: None,
+                                                    content: Some(chunk.to_string()),
+                                                    tool_calls: None,
+                                                },
+                                                finish_reason: None,
+                                            }],
+                                        };
+                                        match serde_json::to_string(&payload) {
+                                            Ok(json) => sse_tx.blocking_send(json).is_ok(),
+                                            Err(_) => false,
+                                        }
+                                    },
+                                );
+
+                                let finish_reason = if res.is_ok() { "stop" } else { "length" };
+                                emit_openai_final_chunk(&sse_tx, id, created, model_name, finish_reason);
+                            }
+
+                            OpenAiCmd::OpenAiComplete {
+                                id,
+                                created,
+                                model: model_name,
+                                messages,
+                                tools,
+                                tool_choice,
+                                max_tokens,
+                                temperature,
+                                top_k,
+                                top_p,
+                                repetition_penalty,
+                                resp_tx,
+                            } => {
+                                let tools_disabled = matches!(
+                                    tool_choice.as_ref().and_then(|v| v.as_str()),
+                                    Some("none")
+                                );
+                                let effective_tools: &[ToolDef] = if tools_disabled { &[] } else { &tools };
+
+                                let (system_prompt, formatted) =
+                                    format_messages_gemma(&messages, effective_tools);
+                                let mut session = model.new_chat_session(4096);
+
+                                let res = model.chat_turn(
+                                    &mut session,
+                                    &formatted,
+                                    system_prompt.as_deref(),
+                                    max_tokens,
+                                    temperature,
+                                    top_k,
+                                    top_p,
+                                    repetition_penalty,
+                                    |_| true,
+                                );
+
+                                let out = match res {
+                                    Ok(raw_content) => {
+                                        let prompt_tokens = session.all_tokens.len();
+                                        let detected_calls = if effective_tools.is_empty() {
+                                            None
+                                        } else {
+                                            parse_tool_calls(&raw_content, effective_tools)
+                                        };
+
+                                        let (content, tool_calls, finish_reason) =
+                                            if let Some(calls) = detected_calls {
+                                                (None, Some(calls), "tool_calls")
+                                            } else {
+                                                (Some(raw_content), None, "stop")
+                                            };
+
+                                        Ok(OpenAiChatResponse {
+                                            id,
+                                            object: "chat.completion",
+                                            created,
+                                            model: model_name,
+                                            choices: vec![OpenAiChoice {
+                                                index: 0,
+                                                message: OpenAiMessage {
+                                                    role: "assistant",
+                                                    content,
+                                                    tool_calls,
+                                                },
+                                                finish_reason,
+                                            }],
+                                            usage: OpenAiUsage {
+                                                prompt_tokens,
+                                                completion_tokens: 0,
+                                                total_tokens: prompt_tokens,
+                                            },
+                                        })
+                                    }
+                                    Err(e) => Err(e),
+                                };
+
+                                let _ = resp_tx.send(out);
+                            }
+                            
+                        }
+                    }
+                    else => break, // Les deux canaux sont fermés
                 }
             }
-        }
+        });
+
+        
     });
 
     Ok(())
@@ -468,8 +490,8 @@ async fn generate_handler(
         let _ = tx.try_send(LegacyStreamMsg::Status("queued"));
 
         state
-            .tx
-            .try_send(WorkerCmd::GenerateStream {
+            .tx_legacy
+            .try_send(LegacyCmd::GenerateStream {
                 prompt: req.prompt,
                 system_prompt: req.system_prompt,
                 max_new_tokens: req.max_new_tokens,
@@ -495,8 +517,8 @@ async fn generate_handler(
 
     let (resp_tx, resp_rx) = oneshot::channel();
     state
-        .tx
-        .try_send(WorkerCmd::GenerateComplete {
+        .tx_legacy
+        .try_send(LegacyCmd::GenerateComplete {
             prompt: req.prompt,
             system_prompt: req.system_prompt,
             max_new_tokens: req.max_new_tokens,
@@ -531,8 +553,8 @@ async fn openai_chat_completions(
     if req.stream {
         let (sse_tx, sse_rx) = mpsc::channel::<String>(64);
         state
-            .tx
-            .try_send(WorkerCmd::OpenAiStream {
+            .tx_openai
+            .try_send(OpenAiCmd::OpenAiStream {
                 id,
                 created,
                 model: model_name,
@@ -558,8 +580,8 @@ async fn openai_chat_completions(
 
     let (resp_tx, resp_rx) = oneshot::channel();
     state
-        .tx
-        .try_send(WorkerCmd::OpenAiComplete {
+        .tx_openai
+        .try_send(OpenAiCmd::OpenAiComplete {
             id,
             created,
             model: model_name,
@@ -589,10 +611,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "../../modelsIA/gemma3_1b".to_string());
     let model_id = std::env::var("MODEL_ID").unwrap_or_else(|_| "gemma3-1b".to_string());
 
-    let (tx, rx) = mpsc::channel::<WorkerCmd>(32);
-    spawn_inference_worker(model_path, rx)?;
+    let (tx_legacy, rx_legacy) = mpsc::channel::<LegacyCmd>(32);
+    let (tx_openai, rx_openai) = mpsc::channel::<OpenAiCmd>(32);
+    spawn_inference_worker(model_path, rx_legacy,rx_openai)?;
 
-    let state = Arc::new(AppState { tx, model_id });
+    let state = Arc::new(AppState { tx_legacy, model_id, tx_openai});
     let app = Router::new()
         .route("/generate", post(generate_handler))
         .route("/v1/models", get(list_models))
