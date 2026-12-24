@@ -18,13 +18,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use gemma_inference_server::openai_api_compatible::openai_dto::{
-    OpenAiChatChunk, OpenAiChunkChoice, OpenAiChunkDelta, OpenAiChatResponse,
-    OpenAiChoice, OpenAiMessage, OpenAiModelsResponse, OpenAiModelCard, OpenAiUsage,
-    ToolDef,OpenAiChatRequest,OpenAiCmd
+    OpenAiModelsResponse, OpenAiModelCard,
+    OpenAiChatRequest,OpenAiCmd
 };
 
 use gemma_inference_server::openai_api_compatible::utils::{
-    now_unix_secs, send_sync
+    now_unix_secs
 };
 
 use gemma_inference_server::inference::utils::{
@@ -33,7 +32,7 @@ use gemma_inference_server::inference::utils::{
 };
 
 use gemma_inference_server::openai_api_compatible::openai_api_parser::{
-    format_messages_gemma, parse_tool_calls, emit_openai_final_chunk
+    handle_openai_job
 };
 
 // ============================================================================
@@ -124,244 +123,7 @@ fn handle_legacy_job(model:&mut Gemma3RustFast, job: LegacyCmd) {
 }
 
 
-fn handle_openai_job(model: &mut Gemma3RustFast, job: OpenAiCmd) {
-    match job {
-        OpenAiCmd::OpenAiStream {
-            id,
-            created,
-            model: model_name,
-            messages,
-            tools,
-            tool_choice,
-            max_tokens,
-            temperature,
-            top_k,
-            top_p,
-            repetition_penalty,
-            sse_tx,
-        } => {
-            let tools_disabled = matches!(
-                tool_choice.as_ref().and_then(|v| v.as_str()),
-                Some("none")
-            );
-            let effective_tools: &[ToolDef] = if tools_disabled { &[] } else { &tools };
-            let (system_prompt, formatted) = format_messages_gemma(&messages, effective_tools);
 
-            // 1. Premier chunk SSE : annonce du rôle assistant
-            let first = OpenAiChatChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk",
-                created,
-                model: model_name.clone(),
-                choices: vec![OpenAiChunkChoice {
-                    index: 0,
-                    delta: OpenAiChunkDelta {
-                        role: Some("assistant"),
-                        content: None,
-                        tool_calls: None,
-                    },
-                    finish_reason: None,
-                }],
-            };
-            if let Ok(json) = serde_json::to_string(&first) {
-                if !send_sync(&sse_tx, json) {
-                    return;
-                }
-            }
-
-            let mut session = model.new_chat_session(4096);
-
-            // 2. Mode avec tools : bufferisation complète pour détecter le JSON tool_call
-            if !effective_tools.is_empty() {
-                let mut full_text = String::new();
-                let res = model.chat_turn(
-                    &mut session,
-                    &formatted,
-                    system_prompt.as_deref(),
-                    max_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    repetition_penalty,
-
-                    |chunk| {
-                        full_text.push_str(chunk);
-                        !sse_tx.is_closed()
-                    },
-                );
-
-                match res {
-                    Ok(_) => {
-                        if let Some(calls) = parse_tool_calls(&full_text, effective_tools) {
-                            let tool_chunk = OpenAiChatChunk {
-                                id: id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model_name.clone(),
-                                choices: vec![OpenAiChunkChoice {
-                                    index: 0,
-                                    delta: OpenAiChunkDelta {
-                                        role: None,
-                                        content: None,
-                                        tool_calls: Some(calls),
-                                    },
-                                    finish_reason: None,
-                                }],
-                            };
-                            if let Ok(json) = serde_json::to_string(&tool_chunk) {
-                                let _ = send_sync(&sse_tx, json);
-                            }
-                            emit_openai_final_chunk(&sse_tx, id, created, model_name, "tool_calls");
-                            return;
-                        }
-
-                        if !full_text.is_empty() {
-                            let text_chunk = OpenAiChatChunk {
-                                id: id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model_name.clone(),
-                                choices: vec![OpenAiChunkChoice {
-                                    index: 0,
-                                    delta: OpenAiChunkDelta {
-                                        role: None,
-                                        content: Some(full_text),
-                                        tool_calls: None,
-                                    },
-                                    finish_reason: None,
-                                }],
-                            };
-                            if let Ok(json) = serde_json::to_string(&text_chunk) {
-                                let _ = send_sync(&sse_tx, json);
-                            }
-                        }
-                        emit_openai_final_chunk(&sse_tx, id, created, model_name, "stop");
-                    }
-                    Err(_) => {
-                        emit_openai_final_chunk(&sse_tx, id, created, model_name, "length");
-                    }
-                }
-                return;
-            }
-
-            // 3. Mode sans tools : vrai streaming token par token
-            let res = model.chat_turn(
-                &mut session,
-                &formatted,
-                system_prompt.as_deref(),
-                max_tokens,
-                temperature,
-                top_k,
-                top_p,
-                repetition_penalty,
-
-                |chunk| {
-                    let payload = OpenAiChatChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk",
-                        created,
-                        model: model_name.clone(),
-                        choices: vec![OpenAiChunkChoice {
-                            index: 0,
-                            delta: OpenAiChunkDelta {
-                                role: None,
-                                content: Some(chunk.to_string()),
-                                tool_calls: None,
-                            },
-                            finish_reason: None,
-                        }],
-                    };
-                    match serde_json::to_string(&payload) {
-                        Ok(json) => send_sync(&sse_tx, json),
-                        Err(_) => false,
-                    }
-                },
-            );
-
-            let finish_reason = if res.is_ok() { "stop" } else { "length" };
-            emit_openai_final_chunk(&sse_tx, id, created, model_name, finish_reason);
-        }
-
-        OpenAiCmd::OpenAiComplete {
-            id,
-            created,
-            model: model_name,
-            messages,
-            tools,
-            tool_choice,
-            max_tokens,
-            temperature,
-            top_k,
-            top_p,
-            repetition_penalty,
-            resp_tx,
-        } => {
-            let tools_disabled = matches!(
-                tool_choice.as_ref().and_then(|v| v.as_str()),
-                Some("none")
-            );
-            let effective_tools: &[ToolDef] = if tools_disabled { &[] } else { &tools };
-
-            let (system_prompt, formatted) = format_messages_gemma(&messages, effective_tools);
-            let mut session = model.new_chat_session(4096);
-
-            let res = model.chat_turn(
-                &mut session,
-                &formatted,
-                system_prompt.as_deref(),
-                max_tokens,
-                temperature,
-                top_k,
-                top_p,
-                repetition_penalty,
-
-                |_| true,
-            );
-
-            let out = match res {
-                Ok(raw_content) => {
-                    let prompt_tokens = session.all_tokens.len();
-                    let detected_calls = if effective_tools.is_empty() {
-                        None
-                    } else {
-                        parse_tool_calls(&raw_content, effective_tools)
-                    };
-
-                    let (content, tool_calls, finish_reason) =
-                        if let Some(calls) = detected_calls {
-                            (None, Some(calls), "tool_calls")
-                        } else {
-                            (Some(raw_content), None, "stop")
-                        };
-
-                    Ok(OpenAiChatResponse {
-                        id,
-                        object: "chat.completion",
-                        created,
-                        model: model_name,
-                        choices: vec![OpenAiChoice {
-                            index: 0,
-                            message: OpenAiMessage {
-                                role: "assistant",
-                                content,
-                                tool_calls,
-                            },
-                            finish_reason,
-                        }],
-                        usage: OpenAiUsage {
-                            prompt_tokens,
-                            completion_tokens: 0,
-                            total_tokens: prompt_tokens,
-                        },
-                    })
-                }
-                Err(e) => Err(e),
-            };
-
-            let _ = resp_tx.send(out);
-        }
-    }
-}
 
 fn spawn_inference_worker(
     model_path: String,
