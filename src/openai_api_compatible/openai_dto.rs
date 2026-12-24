@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use crate::openai_api_compatible::utils::{default_max_tokens, default_temp, default_top_k, default_top_p, default_rep_penalty};
+use crate::inference::utils::{default_max_tokens, default_temp, default_top_k, default_top_p, default_rep_penalty};
 
 use tokio::sync::{mpsc, oneshot};
 // ============================================================================

@@ -302,3 +302,9 @@ impl<'a, T: ByteTokenizer> StreamDecoder<'a, T> {
         text
     }
 }
+
+pub fn default_max_tokens() -> usize { 256 }
+pub fn default_temp() -> f32 { 0.7 }
+pub fn default_top_k() -> usize { 50 }
+pub fn default_top_p() -> f32 { 0.9 }
+pub fn default_rep_penalty() -> f32 { 1.1 }

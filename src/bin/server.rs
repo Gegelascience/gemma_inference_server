@@ -24,8 +24,12 @@ use gemma_inference_server::openai_api_compatible::openai_dto::{
 };
 
 use gemma_inference_server::openai_api_compatible::utils::{
-    default_max_tokens, default_temp, default_top_k, default_top_p, default_rep_penalty, 
     now_unix_secs, send_sync
+};
+
+use gemma_inference_server::inference::utils::{
+    default_max_tokens, default_temp, default_top_k, default_top_p, default_rep_penalty, 
+
 };
 
 use gemma_inference_server::openai_api_compatible::openai_api_parser::{
